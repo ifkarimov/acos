@@ -1,6 +1,9 @@
 #include "network.h"
 #include "dispatcher.h"
 #include "output.h"
+#ifdef USE_UDP
+#include "udp.h"
+#endif
 
 #include <errno.h>
 #include <limits.h>
@@ -22,11 +25,17 @@ typedef struct {
     int role;
     int id;
     bool closing;
+#ifdef USE_UDP
+    UdpPeer peer;
+#else
     bool write_shutdown;
+#endif
     long long last_line;
     long long close_deadline;
+#ifndef USE_UDP
     char input[NETWORK_LINE];
     size_t input_size;
+#endif
     char output[NETWORK_QUEUE];
     size_t output_start;
     size_t output_size;
@@ -40,6 +49,10 @@ typedef struct {
     bool blocked[NETWORK_PARTICIPANTS];
     long long next_step[NETWORK_PARTICIPANTS];
     unsigned int seeds[RESERVOIR_COUNT];
+#ifdef USE_UDP
+    uint32_t closed[NETWORK_CLIENTS]; // запоздавший HELLO не должен занять роль заново
+    int next_closed;
+#endif
     int listener;
     int tick;
     int max_ticks;
@@ -65,12 +78,20 @@ static void close_client(Server *server, int slot) {
     Client *client = &server->clients[slot];
     if (client->fd != -1) {
         release_role(server, slot);
+#ifdef USE_UDP
+        server->closed[server->next_closed] = client->peer.session;
+        server->next_closed = (server->next_closed + 1) % NETWORK_CLIENTS;
+#else
         close(client->fd);
+#endif
         client->fd = -1;
     }
 }
 
 static bool queue_text(Server *server, int slot, const char *text) {
+    if (slot < 0 || slot >= NETWORK_CLIENTS) {
+        return false;
+    }
     Client *client = &server->clients[slot];
     if (client->fd == -1) {
         return false;
@@ -150,15 +171,17 @@ static void finish(Server *server, int result, const char *reason) {
     server->stopping = true;
     server->running = false;
     server->result = result;
+#ifndef USE_UDP
     close(server->listener);
     server->listener = -1;
+#endif
     char text[256];
     snprintf(text, sizeof(text), "[FINISH] %s\n", reason);
     notice(server, text);
     status(server, -1, true);
     snprintf(text, sizeof(text), "@done %d\n", server->result);
     for (int i = 0; i < NETWORK_CLIENTS; ++i) {
-        if (server->clients[i].fd != -1) {
+        if (server->clients[i].fd != -1 && !server->clients[i].closing) {
             retire_client(server, i, text);
         }
     }
@@ -360,7 +383,12 @@ static void command(Server *server, int slot, const char *line) {
     } else if (strcmp(line, "PING") == 0) {
         queue_text(server, slot, "@pong\n");
     } else if (strcmp(line, "QUIT") == 0) {
+#ifdef USE_UDP
+        // Подтверждение уже отправлено при получении QUIT
+        close_client(server, slot);
+#else
         retire_client(server, slot, "@done 0\n");
+#endif
     } else if (client->role == ADMIN) {
         admin_command(server, slot, line);
     } else if (strcmp(line, "STEP") == 0) {
@@ -371,6 +399,102 @@ static void command(Server *server, int slot, const char *line) {
     }
 }
 
+#ifdef USE_UDP
+// У сервера один сокет. Номер запуска отличает нового клиента на том же порту
+static int find_client(Server *server, const struct sockaddr_in *address, const UdpPacket *packet) {
+    int slot = -1;
+    for (int i = 0; i < NETWORK_CLIENTS; ++i) {
+        Client *client = &server->clients[i];
+        if (client->fd == -1) {
+            if (slot == -1) {
+                slot = i;
+            }
+        } else if (client->peer.session == packet->session &&
+                   client->peer.address.sin_addr.s_addr == address->sin_addr.s_addr &&
+                   client->peer.address.sin_port == address->sin_port) {
+            return i;
+        }
+    }
+    if (server->stopping || slot == -1 || packet->number != 1 || packet->ack != 0) {
+        return -1;
+    }
+    for (int i = 0; i < NETWORK_CLIENTS; ++i) {
+        if (server->closed[i] == packet->session) {
+            return -1;
+        }
+    }
+    Client *client = &server->clients[slot];
+    memset(client, 0, sizeof(*client));
+    client->fd = server->listener;
+    client->role = UNREGISTERED;
+    client->peer.address = *address;
+    client->peer.session = packet->session;
+    return slot;
+}
+
+static void read_packet(Server *server) {
+    UdpPacket packet;
+    struct sockaddr_in address;
+    int size = UdpRead(server->listener, &packet, &address);
+    if (size <= 0) {
+        if (size < 0) {
+            perror("recvfrom");
+        }
+        return;
+    }
+    int slot = find_client(server, &address, &packet);
+    if (slot == -1) {
+        return;
+    }
+    Client *client = &server->clients[slot];
+    if (!UdpAccept(server->listener, &client->peer, &packet) || client->closing) {
+        return;
+    }
+    client->last_line = NetworkTime();
+    size_t length = (size_t)size - offsetof(UdpPacket, data);
+    // В одной датаграмме клиента должна быть ровно одна команда
+    if (packet.data[length - 1] != '\n' || memchr(packet.data, '\0', length) != NULL ||
+        memchr(packet.data, '\n', length - 1) != NULL) {
+        retire_client(server, slot, "@error Invalid datagram\n");
+        return;
+    }
+    packet.data[length - 1] = '\0';
+    command(server, slot, packet.data);
+}
+
+// Снимок состояния может занимать несколько пакетов, строки передаются целиком
+static void write_packet(Server *server, int slot) {
+    Client *client = &server->clients[slot];
+    if (client->peer.size != 0) {
+        UdpRetry(server->listener, &client->peer);
+        return;
+    }
+    size_t size = client->output_size - client->output_start;
+    if (size == 0) {
+        if (client->closing) {
+            close_client(server, slot);
+        }
+        return;
+    }
+    const char *text = client->output + client->output_start;
+    if (size > UDP_DATA) {
+        size = UDP_DATA;
+        while (size != 0 && text[size - 1] != '\n') {
+            --size;
+        }
+        if (size == 0) {
+            fprintf(stderr, "Output line is too long\n");
+            close_client(server, slot);
+            return;
+        }
+    }
+    if (UdpSend(server->listener, &client->peer, text, size) == 0) {
+        client->output_start += size;
+    } else {
+        close_client(server, slot);
+    }
+}
+#else
 static void read_client(Server *server, int slot) {
     Client *client = &server->clients[slot];
     ssize_t received = recv(client->fd, client->input + client->input_size,
@@ -449,6 +573,7 @@ static void accept_clients(Server *server) {
         client->last_line = NetworkTime();
     }
 }
+#endif
 
 static int run(Server *server) {
     while (true) {
@@ -472,7 +597,11 @@ static int run(Server *server) {
                 }
             }
         }
+#ifdef USE_UDP
+        struct pollfd events[1];
+#else
         struct pollfd events[NETWORK_CLIENTS + 1];
+#endif
         events[0] = (struct pollfd){.fd = server->listener, .events = POLLIN};
         int active = 0;
         for (int i = 0; i < NETWORK_CLIENTS; ++i) {
@@ -480,6 +609,15 @@ static int run(Server *server) {
             if (client->fd != -1 && client->closing && now >= client->close_deadline) {
                 close_client(server, i);
             }
+#ifdef USE_UDP
+            if (client->fd != -1 && !client->closing && now - client->last_line >= 4000) {
+                fprintf(stderr, "Client %d stopped responding\n", i);
+                close_client(server, i);
+            }
+            if (client->fd != -1) {
+                write_packet(server, i);
+            }
+#else
             if (client->fd != -1 && client->closing && !client->write_shutdown &&
                 client->output_size == client->output_start) {
                 // Сначала передаём итог, затем дочитываем вход, чтобы close не отправил RST
@@ -493,6 +631,7 @@ static int run(Server *server) {
             if (client->output_size != client->output_start) {
                 events[i + 1].events |= POLLOUT;
             }
+#endif
             active += client->fd != -1;
         }
         if (server->stopping && active == 0) {
@@ -502,7 +641,7 @@ static int run(Server *server) {
         if (server->running && server->next_tick - now < timeout) {
             timeout = server->next_tick > now ? (int)(server->next_tick - now) : 0;
         }
-        int ready = poll(events, NETWORK_CLIENTS + 1, timeout);
+        int ready = poll(events, sizeof(events) / sizeof(events[0]), timeout);
         if (ready == -1) {
             if (errno == EINTR) {
                 continue;
@@ -510,6 +649,11 @@ static int run(Server *server) {
             perror("poll");
             return 2;
         }
+#ifdef USE_UDP
+        if (events[0].revents & POLLIN) {
+            read_packet(server);
+        }
+#else
         // Сначала обрабатываем уже подключённых клиентов, затем принимаем новые соединения
         for (int i = 0; i < NETWORK_CLIENTS; ++i) {
             Client *client = &server->clients[i];
@@ -541,6 +685,7 @@ static int run(Server *server) {
         if (server->listener != -1 && (events[0].revents & POLLIN)) {
             accept_clients(server);
         }
+#endif
     }
 }
 
@@ -559,7 +704,11 @@ int main(int argc, char **argv) {
     }
     int listener = NetworkListen(argv[1], port);
     if (listener == -1) {
+#ifdef USE_UDP
+        perror("bind");
+#else
         perror("listen");
+#endif
         return 2;
     }
     Server *server = calloc(1, sizeof(*server));
@@ -585,7 +734,11 @@ int main(int argc, char **argv) {
     ModelInit(&server->system);
     DispatcherInit(&server->dispatcher, &server->system);
     setvbuf(stdout, NULL, _IOLBF, 0);
+#ifdef USE_UDP
+    printf("[READY] UDP server %s:%d, ticks = %d, delay = %ld ms, seed = %u\n", argv[1], port, ticks, delay, seed);
+#else
     printf("[READY] TCP server %s:%d, ticks = %d, delay = %ld ms, seed = %u\n", argv[1], port, ticks, delay, seed);
+#endif
     int result = run(server);
     for (int i = 0; i < NETWORK_CLIENTS; ++i) {
         close_client(server, i);

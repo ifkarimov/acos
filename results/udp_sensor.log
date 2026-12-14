@@ -1,0 +1,34 @@
+[REGISTER] sensor 0: connection = 10
+[START] Connected 12 participants
+[STEP][Tick #1] sensor 0
+[SENSOR][Tick #1] North Reservoir's level is 88.0 (message #1)
+[MESSAGE][Tick #1] Message #1 is sent. Delivery tick is 2
+[STEP][Tick #3] sensor 0
+[SENSOR][Tick #3] North Reservoir's level is 69.0 (message #3)
+[MESSAGE][Tick #3] Message #3 is sent. Delivery tick is 4
+[STEP][Tick #4] sensor 0
+[SENSOR][Tick #4] North Reservoir's level is 71.0 (message #5)
+[MESSAGE][Tick #4] Message #5 was LOST!
+[STEP][Tick #6] sensor 0
+[SENSOR][Tick #6] North Reservoir's level is 60.0 (message #7)
+[MESSAGE][Tick #6] Message #7 is sent. Delivery tick is 9
+[STEP][Tick #8] sensor 0
+[SENSOR][Tick #8] North Reservoir's level is 40.0 (message #9)
+[MESSAGE][Tick #8] Message #9 is sent. Delivery tick is 11
+[STEP][Tick #11] sensor 0
+[SENSOR][Tick #11] North Reservoir's level is 29.0 (message #11)
+[MESSAGE][Tick #11] Message #11 is sent. Delivery tick is 13
+[STEP][Tick #12] sensor 0
+[SENSOR][Tick #12] North Reservoir's level is 9.0 (message #13)
+[MESSAGE][Tick #12] Message #13 is sent. Delivery tick is 14
+[STEP][Tick #15] sensor 0
+[SENSOR][Tick #15] North Reservoir's level is 12.0 (message #16)
+[MESSAGE][Tick #15] Message #16 is sent. Delivery tick is 18
+[STEP][Tick #17] sensor 0
+[SENSOR][Tick #17] North Reservoir's level is 24.0 (message #18)
+[MESSAGE][Tick #17] Message #18 is sent. Delivery tick is 18
+[MESSAGE][Tick #17] Duplicate of message #18 is sent. Delivery tick is 21
+[STEP][Tick #19] sensor 0
+[SENSOR][Tick #19] North Reservoir's level is 36.0 (message #20)
+[MESSAGE][Tick #19] Message #20 is sent. Delivery tick is 19
+[FINISH] Requested tick count is completed

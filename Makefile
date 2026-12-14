@@ -6,10 +6,11 @@ SOURCES = main.c model.c dispatcher.c output.c simulation.c ipc.c
 HEADERS = model.h dispatcher.h output.h simulation.h ipc.h
 NETWORK_OBJECTS = network_model.o network_dispatcher.o network_status.o
 NETWORK_PROGRAMS = water_server water_client water_observer water_admin
+UDP_PROGRAMS = water_udp_server water_udp_client water_udp_observer water_udp_admin
 
-.PHONY: all clean test network test-network
+.PHONY: all clean test network test-network udp test-udp
 
-all: water_system water_system_unnamed water_independent network
+all: water_system water_system_unnamed water_independent network udp
 
 water_system: $(SOURCES) $(HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOURCES) $(IPC_FLAGS) -o $@
@@ -43,6 +44,17 @@ water_observer: observer.c network_client.c network.c network.h model.h
 water_admin: admin.c network_client.c network.c network.h model.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) admin.c network_client.c network.c -o $@
 
+udp: $(UDP_PROGRAMS)
+
+water_udp_server: server.c network.c network_output.c network.h udp.c udp.h $(NETWORK_OBJECTS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DUSE_UDP server.c network.c network_output.c udp.c $(NETWORK_OBJECTS) -o $@
+
+water_udp_%: %.c network_client.c network.c network.h model.h udp.c udp.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DUSE_UDP $< network_client.c network.c udp.c -o $@
+
+test-udp: udp
+	python3 -B tests/network_tests.py udp
+
 test-network: network
 	python3 tests/network_tests.py
 
@@ -52,7 +64,8 @@ test: all
 	python3 tests/process_tests.py
 	python3 tests/independent_tests.py
 	python3 tests/network_tests.py
+	python3 -B tests/network_tests.py udp
 
 clean:
 	rm -f water_system water_system_unnamed water_independent
-	rm -f $(NETWORK_PROGRAMS) $(NETWORK_OBJECTS)
+	rm -f $(NETWORK_PROGRAMS) $(NETWORK_OBJECTS) $(UDP_PROGRAMS)
