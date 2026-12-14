@@ -1,5 +1,9 @@
 #include "network.h"
 #include "model.h"
+#ifdef USE_UDP
+#include "udp.h"
+#include <sys/random.h>
+#endif
 
 #include <errno.h>
 #include <poll.h>
@@ -11,6 +15,9 @@
 
 typedef struct {
     int fd;
+#ifdef USE_UDP
+    UdpPeer peer;
+#endif
     int role;
     long period;
     long long next_step;
@@ -19,6 +26,43 @@ typedef struct {
     bool pending;
     const char *admin_command;
 } ClientState;
+
+static int send_command(ClientState *state, const char *text) {
+#ifdef USE_UDP
+    return UdpSend(state->fd, &state->peer, text, strlen(text));
+#else
+    return NetworkSend(state->fd, text);
+#endif
+}
+
+#ifdef USE_UDP
+// При выходе по Ctrl + C уведомляем сервер, чтобы сразу освободить роль
+static void leave(ClientState *state) {
+    long long deadline = NetworkTime() + 500;
+    bool sent = false;
+    while (NetworkTime() < deadline) {
+        if (state->peer.size == 0) {
+            if (sent) {
+                return;
+            }
+            send_command(state, "QUIT\n");
+            sent = true;
+        }
+        UdpRetry(state->fd, &state->peer);
+        struct pollfd event = {.fd = state->fd, .events = POLLIN};
+        if (poll(&event, 1, 20) > 0) {
+            UdpPacket packet;
+            int size = UdpRead(state->fd, &packet, NULL);
+            if (size < 0) {
+                return;
+            }
+            if (size > 0) {
+                UdpAccept(state->fd, &state->peer, &packet);
+            }
+        }
+    }
+}
+#endif
 
 // Служебные строки начинаются с @, обычные строки содержат события модели
 static int receive_line(ClientState *state, const char *line) {
@@ -30,7 +74,7 @@ static int receive_line(ClientState *state, const char *line) {
         }
         state->ready = true;
         state->period = period * (state->role == 3 ? MESSAGE_PERIOD : 1);
-        if (state->admin_command != NULL && NetworkSend(state->fd, state->admin_command) != 0) {
+        if (state->admin_command != NULL && send_command(state, state->admin_command) != 0) {
             return 2;
         }
     } else if (strncmp(line, "@run ", 5) == 0) {
@@ -80,20 +124,28 @@ static int run(ClientState *state) {
             fprintf(stderr, "Server stopped responding\n");
             return 2;
         }
-        if (state->ready && now >= next_ping) {
-            if (NetworkSend(state->fd, "PING\n") != 0) {
+        bool available = true;
+#ifdef USE_UDP
+        UdpRetry(state->fd, &state->peer);
+        available = state->peer.size == 0;
+#endif
+        if (available && state->ready && now >= next_ping) {
+            if (send_command(state, "PING\n") != 0) {
                 return 2;
             }
             next_ping = now + 1000;
+#ifdef USE_UDP
+            available = false;
+#endif
         }
-        if (state->running && !state->pending && now >= state->next_step) {
-            if (NetworkSend(state->fd, "STEP\n") != 0) {
+        if (available && state->running && !state->pending && now >= state->next_step) {
+            if (send_command(state, "STEP\n") != 0) {
                 return 2;
             }
             state->pending = true;
         }
         int timeout = 20;
-        if (state->running && !state->pending && state->next_step - now < timeout) {
+        if (available && state->running && !state->pending && state->next_step - now < timeout) {
             timeout = state->next_step > now ? (int)(state->next_step - now) : 0;
         }
         struct pollfd event = {.fd = state->fd, .events = POLLIN};
@@ -103,12 +155,32 @@ static int run(ClientState *state) {
         }
         if (ready == -1 || (event.revents & POLLNVAL) ||
             ((event.revents & POLLERR) && !(event.revents & (POLLIN | POLLHUP)))) {
+#ifdef USE_UDP
+            fprintf(stderr, "UDP server is unavailable\n");
+#else
             fprintf(stderr, "TCP connection failed\n");
+#endif
             return 2;
         }
         if (!(event.revents & (POLLIN | POLLHUP))) {
             continue;
         }
+#ifdef USE_UDP
+        UdpPacket packet;
+        int length = UdpRead(state->fd, &packet, NULL);
+        if (length < 0) {
+            perror("recvfrom");
+            return 2;
+        }
+        if (length == 0 || !UdpAccept(state->fd, &state->peer, &packet)) {
+            continue;
+        }
+        size_t received = (size_t)length - offsetof(UdpPacket, data);
+        if (packet.data[received - 1] != '\n') {
+            return 2;
+        }
+        memcpy(input, packet.data, received);
+#else
         ssize_t received = recv(state->fd, input + size, sizeof(input) - 1 - size, 0);
         if (received == -1 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
             continue;
@@ -117,6 +189,7 @@ static int run(ClientState *state) {
             fprintf(stderr, "Server closed the connection without a completion message\n");
             return 2;
         }
+#endif
         if (memchr(input + size, '\0', (size_t)received) != NULL) {
             return 2;
         }
@@ -139,7 +212,11 @@ static int run(ClientState *state) {
             return 2;
         }
     }
+#ifdef USE_UDP
+    leave(state);
+#else
     // Закрытие TCP-соединения освобождает роль, остальные участники остаются подключены
+#endif
     return 0;
 }
 
@@ -190,7 +267,16 @@ int NetworkClient(int argc, char **argv, const char *mode) {
     char hello[128];
     snprintf(hello, sizeof(hello), "HELLO 1 %s %d\n", worker ? argv[3] : mode, id);
     ClientState state = {.fd = fd, .role = role, .admin_command = admin ? admin_command : NULL};
-    int result = NetworkSend(fd, hello) == 0 ? run(&state) : 2;
+#ifdef USE_UDP
+    do {
+        if (getrandom(&state.peer.session, sizeof(state.peer.session), 0) != sizeof(state.peer.session)) {
+            perror("getrandom");
+            close(fd);
+            return 2;
+        }
+    } while (state.peer.session == 0);
+#endif
+    int result = send_command(&state, hello) == 0 ? run(&state) : 2;
     close(fd);
     return network_stop ? 0 : result;
 }

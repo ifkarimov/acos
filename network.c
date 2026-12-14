@@ -73,12 +73,16 @@ int NetworkIndex(int role, int id) {
 
 int NetworkSocket(int fd) {
     int flags = fcntl(fd, F_GETFL);
+#ifdef USE_UDP
+    return flags == -1 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+#else
     int enabled = 1;
     if (flags == -1 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1 ||
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) == -1) {
         return -1;
     }
     return 0;
+#endif
 }
 
 static int address(const char *ip, int port, struct sockaddr_in *result) {
@@ -92,6 +96,34 @@ static int address(const char *ip, int port, struct sockaddr_in *result) {
     return 0;
 }
 
+#ifdef USE_UDP
+static int udp_socket(const char *ip, int port, int server) {
+    struct sockaddr_in endpoint;
+    if (address(ip, port, &endpoint) != 0) {
+        return -1;
+    }
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd == -1) {
+        return -1;
+    }
+    struct sockaddr *addr = (struct sockaddr *)&endpoint;
+    if (NetworkSocket(fd) != 0 || (server ? bind(fd, addr, sizeof(endpoint)) : connect(fd, addr, sizeof(endpoint))) != 0) {
+        int error = errno;
+        close(fd);
+        errno = error;
+        return -1;
+    }
+    return fd;
+}
+
+int NetworkListen(const char *ip, int port) {
+    return udp_socket(ip, port, 1);
+}
+
+int NetworkConnect(const char *ip, int port) {
+    return udp_socket(ip, port, 0);
+}
+#else
 int NetworkListen(const char *ip, int port) {
     struct sockaddr_in local;
     if (address(ip, port, &local) != 0) {
@@ -155,6 +187,7 @@ int NetworkConnect(const char *ip, int port) {
     errno = error;
     return -1;
 }
+#endif
 
 int NetworkWrite(int fd, const char *text, size_t size) {
     while (size != 0) {
@@ -171,6 +204,7 @@ int NetworkWrite(int fd, const char *text, size_t size) {
     return 0;
 }
 
+#ifndef USE_UDP
 // Команды короткие, но даже их send может передать не целиком
 int NetworkSend(int fd, const char *text) {
     size_t size = strlen(text);
@@ -191,3 +225,4 @@ int NetworkSend(int fd, const char *text) {
     }
     return size == 0 ? 0 : -1;
 }
+#endif

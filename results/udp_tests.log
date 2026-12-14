@@ -1,0 +1,9 @@
+UDP: invalid arguments and unavailable server passed
+UDP: finite runs, fast mode, separate output and model invariants passed
+UDP: multiple observers, all 12 reconnecting roles and admin commands passed
+UDP: signals, shutdown before start and unexpected server death passed
+UDP: malformed packets, duplicate registration, out-of-order commands and occupied port passed
+UDP: lost registration, step, response and final packet, duplicated traffic passed
+UDP: an observer without acknowledgements cannot block the server
+UDP: physical accident reaches all clients with exit code 1
+All UDP tests passed

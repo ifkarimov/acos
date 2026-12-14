@@ -7,6 +7,7 @@ import shlex
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -14,10 +15,19 @@ import time
 root = Path(__file__).resolve().parent.parent
 roles = [('reservoir', 2), ('district', 3), ('pump', 4), ('sensor', 2), ('dispatcher', 1)]
 results = root / 'results'
+udp = sys.argv[1:] == ['udp']
+transport = 'UDP' if udp else 'TCP'
+prefix = 'udp' if udp else 'network'
+
+
+def program(name):
+    if udp and str(name).startswith('water_'):
+        return name.replace('water_', 'water_udp_', 1)
+    return name
 
 
 def free_port():
-    with socket.socket() as connection:
+    with socket.socket(type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as connection:
         connection.bind(('127.0.0.1', 0))
         return str(connection.getsockname()[1])
 
@@ -39,7 +49,7 @@ class Session:
 
     def launch(self, name, *arguments, host='127.0.0.1'):
         log = open(Path(self.directory.name) / f'{len(self.processes)}.log', 'w+')
-        process = subprocess.Popen([str(root / name), host, self.port, *arguments], stdout=log, stderr=log)
+        process = subprocess.Popen([str(root / program(name)), host, self.port, *arguments], stdout=log, stderr=log)
         self.processes.append(process)
         self.logs[process] = log
         return process
@@ -135,15 +145,15 @@ def finite():
                 assert 'CURRENT STATUS' not in session.text(worker)
                 assert worker.returncode == 0, session.text(worker)[-4000:]
             if seed == 42:
-                (results / 'network_observer.log').write_text(text)
-                (results / 'network_server.log').write_text(session.text(session.server))
-                (results / 'network_sensor.log').write_text(session.text(session.workers['sensor', 0]))
+                (results / f'{prefix}_observer.log').write_text(text)
+                (results / f'{prefix}_server.log').write_text(session.text(session.server))
+                (results / f'{prefix}_sensor.log').write_text(session.text(session.workers['sensor', 0]))
     with Session(ticks=5, delay=0) as session:
         observer = session.observer()
         session.participants()
         session.finish()
         check_state(session.text(observer))
-    print('TCP: finite runs, fast mode, separate output and model invariants passed', flush=True)
+    print(f'{transport}: finite runs, fast mode, separate output and model invariants passed', flush=True)
 
 
 def reconnect():
@@ -164,7 +174,7 @@ def reconnect():
                 worker = session.workers[role, index]
                 pauses = session.text(session.server).count('[PAUSE]')
                 resumes = session.text(session.server).count('[RESUME]')
-                if index == 0:
+                if index == 0 and (not udp or role == 'sensor'):
                     worker.kill()
                     session.expected[worker] = -signal.SIGKILL
                 else:
@@ -197,8 +207,8 @@ def reconnect():
         session.admin('stop')
         session.finish()
         assert '[RESUME]' in session.text(replacement)
-        (results / 'network_reconnect.log').write_text(session.text(session.server))
-    print('TCP: multiple observers, all 12 reconnecting roles and admin commands passed', flush=True)
+        (results / f'{prefix}_reconnect.log').write_text(session.text(session.server))
+    print(f'{transport}: multiple observers, all 12 reconnecting roles and admin commands passed', flush=True)
 
 
 def shutdown():
@@ -222,7 +232,7 @@ def shutdown():
         session.server.wait()
         for process in session.processes[1:]:
             assert process.wait(timeout=5) == 2, session.text(process)
-    print('TCP: signals, shutdown before start and unexpected server death passed', flush=True)
+    print(f'{transport}: signals, shutdown before start and unexpected server death passed', flush=True)
 
 
 def receive_until(connection, marker):
@@ -336,6 +346,8 @@ def accident():
         flags = ['-D_POSIX_C_SOURCE=200809L', '-std=c17', '-Wall', '-Wextra', '-Wpedantic', '-Werror', '-I', str(root)]
         subprocess.run(compiler + flags + ['-Dprintf=NetworkPrint', '-c', str(path / 'model.c'), '-o', str(path / 'model.o')], check=True)
         program = path / 'accident_server'
+        if udp:
+            flags.extend(['-DUSE_UDP', str(root / 'udp.c')])
         subprocess.run(compiler + flags + [str(root / name) for name in ['server.c', 'network.c', 'network_output.c', 'network_dispatcher.o', 'network_status.o']] + [str(path / 'model.o'), '-o', str(program)], check=True)
         with Session(delay=50, server=str(program)) as session:
             observer = session.observer()
@@ -343,7 +355,7 @@ def accident():
             session.finish(expected=1)
             assert '[FATAL]' in session.text(observer)
             assert 'SUMMARY' in session.text(observer)
-    print('TCP: physical accident reaches all clients with exit code 1', flush=True)
+    print(f'{transport}: physical accident reaches all clients with exit code 1', flush=True)
 
 
 def arguments():
@@ -359,11 +371,11 @@ def arguments():
         ('water_admin', ['127.0.0.1', '5000', 'connect', 'observer', '0']),
         ('water_admin', ['127.0.0.1', '5000', 'stop', 'extra']),
     ]:
-        result = subprocess.run([str(root / name), *args], capture_output=True, timeout=3)
+        result = subprocess.run([str(root / program(name)), *args], capture_output=True, timeout=3)
         assert result.returncode == 2, (name, args, result)
     port = free_port()
-    assert subprocess.run([str(root / 'water_observer'), '127.0.0.1', port], capture_output=True, timeout=7).returncode == 2
-    print('TCP: invalid arguments and unavailable server passed', flush=True)
+    assert subprocess.run([str(root / program('water_observer')), '127.0.0.1', port], capture_output=True, timeout=7).returncode == 2
+    print(f'{transport}: invalid arguments and unavailable server passed', flush=True)
 
 
 results.mkdir(exist_ok=True)
@@ -371,8 +383,13 @@ arguments()
 finite()
 reconnect()
 shutdown()
-protocol()
-slow_observer()
-heartbeat()
+if udp:
+    from udp_tests import datagrams, losses, slow_reader
+    datagrams(Session)
+    losses(Session, roles)
+    slow_reader(Session)
+else:
+    for test in [protocol, slow_observer, heartbeat]:
+        test()
 accident()
-print('All TCP tests passed', flush=True)
+print(f'All {transport} tests passed', flush=True)
